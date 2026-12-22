@@ -2109,6 +2109,7 @@ fn builtin_component(
         "minecraft:consumable" => write_consumable(value, ids, &mut w)?,
         "minecraft:bees" => write_bees(value, ids, &mut w)?,
         "minecraft:block_state" => write_block_state(value, &mut w)?,
+        "minecraft:equippable" => write_equippable(value, ids, &mut w)?,
         _ => return None,
     }
     Some(horizon_protocol::item::Component::Raw(w.data))
@@ -2275,6 +2276,52 @@ fn write_consumable(
         write_consume_effect(effect, ids, w)?;
     }
     Some(())
+}
+
+/// `Equippable.STREAM_CODEC` from `Equippable.CODEC`'s saved form. A flag the
+/// stack leaves out is written at its codec default; the sounds (optional since
+/// 26.4), the asset, the overlay and the allowed entities are written as absent.
+fn write_equippable(
+    value: &horizon_core::nbt::Tag,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    use horizon_world::datafix::dynamic::{as_bool_opt, namespaced};
+    let sound = |key: &str, w: &mut horizon_protocol::buf::Writer| {
+        let sound = value.get(key);
+        w.bool(sound.is_some());
+        sound.map_or(Some(()), |sound| write_sound(sound, ids, w))
+    };
+    w.varint(crate::item_sync::equipment_slot_id(&tag_text(
+        value.get("slot")?,
+    )?)?);
+    sound("equip_sound", w)?;
+    for key in ["asset_id", "camera_overlay"] {
+        let id = value.get(key);
+        w.bool(id.is_some());
+        if let Some(id) = id {
+            w.string(&namespaced(&tag_text(id)?));
+        }
+    }
+    let allowed = value.get("allowed_entities");
+    w.bool(allowed.is_some());
+    if let Some(allowed) = allowed {
+        write_holder_set("minecraft:entity_type", allowed, ids, w)?;
+    }
+    for (key, default) in [
+        ("dispensable", true),
+        ("swappable", true),
+        ("damage_on_hurt", true),
+        ("equip_on_interact", false),
+        ("can_be_sheared", false),
+    ] {
+        w.bool(
+            value
+                .get(key)
+                .map_or(Some(default), |flag| as_bool_opt(Some(flag)))?,
+        );
+    }
+    sound("shearing_sound", w)
 }
 
 /// `Bees.STREAM_CODEC` from the saved list: each `Occupant` as its
@@ -2840,6 +2887,12 @@ pub(super) fn network_stack(
             (
                 "minecraft:block_state",
                 horizon_protocol::item::component::BLOCK_STATE,
+            ),
+            // Which slot a stack is worn in and the equipment asset it is drawn
+            // with there: without it a client shows the item's own.
+            (
+                "minecraft:equippable",
+                horizon_protocol::item::component::EQUIPPABLE,
             ),
         ] {
             // `StackData::other` answers "!name" from the list alone (it is none of the fields it answers by
@@ -3693,6 +3746,40 @@ mod tests {
         assert_eq!(default_bytes, dw.data);
         let (unknown, _) = parse_snbt(r#"{animation:"juggle"}"#).unwrap();
         assert!(builtin_component("minecraft:consumable", &unknown, &ids).is_none());
+    }
+
+    /// A stack's own `equippable` goes out as `Equippable.STREAM_CODEC`, a field it leaves out at
+    /// its codec default. A slot vanilla doesn't have is refused.
+    #[test]
+    fn a_saved_equippable_is_written_as_the_stream_codec() {
+        let ids = |registry: &str, name: &str| match (registry, name) {
+            ("minecraft:sound_event", "minecraft:item.armor.equip_iron") => Some(12),
+            ("minecraft:entity_type", "minecraft:player") => Some(7),
+            _ => None,
+        };
+        let written = |snbt: &str| {
+            let (value, _) = horizon_core::nbt::parse_snbt(snbt).unwrap();
+            match builtin_component("minecraft:equippable", &value, &ids) {
+                Some(Component::Raw(bytes)) => Some(bytes),
+                _ => None,
+            }
+        };
+        let full = r#"{slot:"chest",equip_sound:"item.armor.equip_iron",asset_id:"a:b",camera_overlay:"c",allowed_entities:"minecraft:player",dispensable:0b,equip_on_interact:1b,shearing_sound:{sound_id:"d:e"}}"#;
+        let mut want = vec![3, 1, 13, 1, 3];
+        want.extend(b"a:b");
+        want.extend([1, 11]);
+        want.extend(b"minecraft:c");
+        // One entity type (its count plus one), the five flags, then a sound of its own with no range.
+        want.extend([1, 2, 7, 0, 1, 1, 1, 0, 1, 0, 3]);
+        want.extend(b"d:e");
+        want.push(0);
+        assert_eq!(written(full), Some(want));
+        assert_eq!(
+            written(r#"{slot:"head"}"#),
+            Some(vec![4, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0])
+        );
+        assert_eq!(written(r#"{slot:"tail"}"#), None);
+        assert_eq!(written("{}"), None);
     }
 
     #[test]

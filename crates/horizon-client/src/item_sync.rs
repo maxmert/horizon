@@ -606,6 +606,11 @@ fn equipment_slot_name(id: i32) -> Option<&'static str> {
     })
 }
 
+/// The id [`equipment_slot_name`] reads: `EquipmentSlot.STREAM_CODEC`'s.
+pub(crate) fn equipment_slot_id(name: &str) -> Option<i32> {
+    (0..8).find(|&id| equipment_slot_name(id) == Some(name))
+}
+
 /// `DyeColor.byId`: an unknown id is white (`OutOfBoundsStrategy.ZERO`).
 fn dye_name(id: i32) -> &'static str {
     usize::try_from(id)
@@ -1528,10 +1533,11 @@ fn holder_set_tag(r: &mut Reader, registry: &str, builtin: &Builtin) -> Option<T
 fn equippable_tag(bytes: &[u8], builtin: &Builtin) -> Option<Tag> {
     let mut r = Reader::new(bytes);
     let slot = equipment_slot_name(r.varint().ok()?)?;
-    let mut fields = vec![
-        ("slot", Tag::String(slot.into())),
-        ("equip_sound", sound_tag(&mut r, builtin)?),
-    ];
+    let mut fields = vec![("slot", Tag::String(slot.into()))];
+    // Both sounds are optional since 26.4: `Equippable.CODEC` leaves an absent one out.
+    if r.bool().ok()? {
+        fields.push(("equip_sound", sound_tag(&mut r, builtin)?));
+    }
     for key in ["asset_id", "camera_overlay"] {
         if r.bool().ok()? {
             fields.push((key, Tag::String(r.string(32767).ok()?.as_str().into())));
@@ -1552,7 +1558,9 @@ fn equippable_tag(bytes: &[u8], builtin: &Builtin) -> Option<Tag> {
     ] {
         fields.push((key, Tag::Byte(i8::from(r.bool().ok()?))));
     }
-    fields.push(("shearing_sound", sound_tag(&mut r, builtin)?));
+    if r.bool().ok()? {
+        fields.push(("shearing_sound", sound_tag(&mut r, builtin)?));
+    }
     Some(Tag::compound(fields))
 }
 
@@ -2696,6 +2704,63 @@ mod tests {
                 back.data().and_then(|d| d.other("minecraft:unbreakable")),
                 unbreakable.then_some(&marker)
             );
+        }
+    }
+
+    /// Armour with an `equippable` of its own reaches the client with its slot and equipment asset,
+    /// with an equip sound or without one: the asset is what the client draws it with when worn.
+    #[test]
+    fn a_stacks_own_equippable_survives_inventory_sync() {
+        use horizon_protocol::buf::{Codec, Reader, Writer};
+        use horizon_protocol::item::Slot;
+        let mut components = vec![String::new(); component::EQUIPPABLE as usize + 1];
+        components[component::EQUIPPABLE as usize] = "minecraft:equippable".into();
+        let names = |names: &[&str]| Ids::from_names(names.iter().map(|n| (*n).into()).collect());
+        let builtin = Builtin {
+            registries: [
+                (
+                    "minecraft:item".into(),
+                    names(&["minecraft:air", "minecraft:iron_chestplate"]),
+                ),
+                (
+                    "minecraft:sound_event".into(),
+                    names(&["minecraft:a", "minecraft:clank"]),
+                ),
+                (
+                    "minecraft:data_component_type".into(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        };
+        let ids = |registry: &str, name: &str| {
+            (registry == "minecraft:sound_event" && name == "minecraft:clank").then_some(1)
+        };
+        for sound in [None, Some("minecraft:clank")] {
+            let mut fields = vec![
+                ("slot", Tag::String("chest".into())),
+                ("asset_id", Tag::String("ruby:plate".into())),
+            ];
+            fields.extend(sound.map(|s| ("equip_sound", Tag::String(s.into()))));
+            let mut worn = ItemStack::new("minecraft:iron_chestplate", 1);
+            worn.data_mut()
+                .set_other("minecraft:equippable", Some(Tag::compound(fields)));
+            let sent = crate::lan::guest::stack_to_network(|_| 1, ids, &Some(worn));
+            let mut w = Writer::new();
+            Slot::write(&sent, &mut w);
+            let received = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+            let stack = from_network(&received, &builtin, &Dynamic::default());
+            let got = stack
+                .data()
+                .and_then(|d| d.other("minecraft:equippable"))
+                .unwrap();
+            let text = |key: &str| match got.get(key) {
+                Some(Tag::String(s)) => Some(s.to_string_lossy()),
+                _ => None,
+            };
+            assert_eq!(text("slot").as_deref(), Some("chest"));
+            assert_eq!(text("asset_id").as_deref(), Some("ruby:plate"));
+            assert_eq!(text("equip_sound").as_deref(), sound);
         }
     }
 
