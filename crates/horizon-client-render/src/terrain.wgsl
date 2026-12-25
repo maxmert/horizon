@@ -318,13 +318,20 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
 // distance, so near chunks win over tiles still under them (gfx/lod.rs's
 // `previous`, columns not complete yet): near water lies a little below a
 // tile's (vanilla's fluid corner heights), and under a smaller step the
-// tile's drew over it, two waters, opaque. A tile's UV step is 1/32, a
-// section's 1/32768 (`terrain_uv`).
+// tile's drew over it, two waters, opaque. A coarser tile goes back a little
+// more: a new finer one can lie in its place for a while, before it is meshed
+// around it, and the two flickered in stripes. All levels together stay under
+// what a fading tile gains, a coarse one can replace finer ones too. A tile's
+// UV step is 1/32, a section's 1/32768 (`terrain_uv`).
 fn fade_depth(clip: vec4<f32>, w: f32) -> vec4<f32> {
     let code = fade_code(w);
     let tile = instance_step(w) > 0.001;
-    var scale = select(1.0, 1.0 - 2e-3, tile);
-    if code != 0u && (code - 1u) % 129u < 64u {
+    let fading_in = code != 0u && (code - 1u) % 129u < 64u;
+    var scale = 1.0;
+    if tile {
+        scale = 1.0 - 2e-3 - 1e-5 * f32(tile_level(w)) - select(2.5e-4, 0.0, fading_in);
+    }
+    if fading_in {
         scale *= 1.0 + 5e-6 * f32(64u - (code - 1u) % 129u);
     } else if code != 0u && !tile {
         // A section leaving (gfx/lod.rs's `HELD`, `fade_out_code`) goes 2% of
@@ -378,7 +385,8 @@ fn terrain_uv(packed: vec2<u32>, w: f32) -> vec2<f32> {
 }
 // A whole section's step (a power of two) carries its fade-in in the mantissa's 23 bits, as
 // `1 - visibility` (gfx.rs's `section_instance`): masked off, the step; the rest is
-// `RenderSection.getVisibility`. A fading one (negative) is fully visible.
+// `RenderSection.getVisibility`. A fading one (negative) is fully visible, and so is a distant
+// tile, whose mantissa holds its level (`tile_level`).
 fn instance_step(w: f32) -> f32 {
     if w > 0.0 {
         return bitcast<f32>(bitcast<u32>(w) & 0xff800000u);
@@ -386,10 +394,17 @@ fn instance_step(w: f32) -> f32 {
     return fract(abs(w));
 }
 fn instance_visibility(w: f32) -> f32 {
-    if w > 0.0 {
+    if w > 0.0 && w < 0.001 {
         return 1.0 - f32(bitcast<u32>(w) & 0x7fffffu) / 8388608.0;
     }
     return 1.0;
+}
+// A distant tile's level (gfx/lod.rs's `instance`), in its fade code or its step's mantissa.
+fn tile_level(w: f32) -> u32 {
+    if w > 0.0 {
+        return bitcast<u32>(w) & 0x7fffffu;
+    }
+    return (fade_code(w) - 1u) / 129u;
 }
 // A fading distant tile's dither code (gfx/lod.rs's `fade_code`), 0 when whole.
 fn fade_code(w: f32) -> u32 {

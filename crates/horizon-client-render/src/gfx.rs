@@ -11065,10 +11065,10 @@ impl Renderer {
                 self.origins.push(section_instance(v.origin, 0, 1.0));
             }
             for v in &visible_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(lod::instance(v));
             }
             for v in &shadow_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(lod::instance(v));
             }
             for v in &shadow_visible {
                 self.origins.push(section_instance(v.origin, 0, 1.0));
@@ -11084,10 +11084,10 @@ impl Renderer {
                     .push(section_instance(v.origin, code, visibility(section)));
             }
             for v in &visible_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(lod::instance(v));
             }
             for v in &shadow_lods {
-                self.origins.push(lod::instance(v.origin, v.fade));
+                self.origins.push(lod::instance(v));
             }
             for v in &shadow_visible {
                 self.origins.push(section_instance(
@@ -11628,10 +11628,14 @@ impl Renderer {
             // front together, a far tile's water under a near chunk's (one fading in, or brought
             // into view by a longer render distance) blended twice and looked opaque. The cost: far
             // water just behind near water shows no surface of its own there.
+            // Finer tiles' water goes before coarser ones' for the same reason: a coarse tile
+            // not yet meshed around new finer ones lies under them.
             let tier = |instance: usize| match instance.checked_sub(visible.len()) {
-                None => 0,
-                Some(tile) if visible_lods[tile].old => 2,
-                Some(_) => 1,
+                None => (0, 0),
+                Some(tile) => {
+                    let tile = &visible_lods[tile];
+                    (if tile.old { 2 } else { 1 }, tile.key.level)
+                }
             };
             self.translucent_draws
                 .sort_unstable_by_key(|&(distance, instance, ..)| {
@@ -12964,11 +12968,11 @@ impl Renderer {
                             })
                             .chain(visible_lods.iter().filter_map(|v| {
                                 let id = lods[&v.key].drawn().flat_id?;
-                                Some((id, lod::instance(v.origin, v.fade)))
+                                Some((id, lod::instance(v)))
                             }))
                             .chain(shadow_lods.iter().filter_map(|v| {
                                 let id = lods[&v.key].drawn().flat_id?;
-                                Some((id, lod::instance(v.origin, v.fade)))
+                                Some((id, lod::instance(v)))
                             })),
                         |page| sorted.buffer(page).clone(),
                         self.own_timing.as_mut(),

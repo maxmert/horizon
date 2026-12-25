@@ -660,6 +660,59 @@ fn mesh_columns_with_edges<L: Look>(
                         (z as i32 * stride + dz) as f32,
                     );
                     let (x1, z1) = (x0 + step as f32, z0 + step as f32);
+                    let last = CELLS as i32 * stride - step;
+                    let (bx, bz) = (x as i32 * stride + dx, z as i32 * stride + dz);
+                    for (side, direction, outer, [nx, nz], plane, u0, u1) in [
+                        (0, Direction::West, bx == 0, [wx - 1, wz + dz], x0, z0, z1),
+                        (
+                            1,
+                            Direction::East,
+                            bx == last,
+                            [ox + key.size(), wz + dz],
+                            x1,
+                            z0,
+                            z1,
+                        ),
+                        (2, Direction::North, bz == 0, [wx + dx, wz - 1], z0, x0, x1),
+                        (
+                            3,
+                            Direction::South,
+                            bz == last,
+                            [wx + dx, oz + key.size()],
+                            z1,
+                            x0,
+                            x1,
+                        ),
+                    ] {
+                        // Toward full detail the whole side is drawn already.
+                        if !outer || is_covered(nx, nz) {
+                            continue;
+                        }
+                        for (i, edge) in neighbors[side].iter().enumerate() {
+                            let start = u0.max(edge.start as f32);
+                            let end = u1.min(edge.end as f32);
+                            let beside = &prepared[edge_offsets[side] + i];
+                            if start < end
+                                && let Some((bottom, top, span, sky)) =
+                                    skirt(column, (!edge.unknown).then_some(beside), own_sky)
+                            {
+                                let mut material = material(span, direction, centre(z * CELLS + x));
+                                // Grass over the edge of dirt would be a second face.
+                                material.faces[1] = None;
+                                for paint in material.faces.iter_mut().flatten() {
+                                    paint.light =
+                                        (paint.light & 0xff00) | (paint.light & 0xff).max(sky);
+                                }
+                                let rect = Rect {
+                                    u0: start,
+                                    v0: bottom,
+                                    u1: end,
+                                    v1: top,
+                                };
+                                add_face(&mut faces, direction, plane, rect, material);
+                            }
+                        }
+                    }
                     for segment in column {
                         if segment.top {
                             add_face(
@@ -928,10 +981,10 @@ mod refinement_tests {
         }
         assert_eq!(area, (parent.size() * parent.size() - 256) as f32);
     }
-    /// A neighbour that is still to come draws no wall against it; an empty
-    /// one (out of range) does.
+    /// Toward a neighbour that is still to come the side ends after `SKIRT`
+    /// blocks; toward an empty one (out of range) all of it is drawn.
     #[test]
-    fn unknown_neighbor_leaves_its_side_out() {
+    fn the_side_toward_an_unknown_neighbor_is_a_skirt() {
         let key = TileKey {
             x: 0,
             z: 0,
@@ -941,8 +994,8 @@ mod refinement_tests {
             Column {
                 surface: None,
                 spans: vec![Span {
-                    min: 0,
-                    max: 8,
+                    min: -64,
+                    max: 100,
                     state: BlockStateId(1),
                     biome: 0,
                     light: 240,
@@ -953,7 +1006,7 @@ mod refinement_tests {
         ];
         let columns: Vec<&[Span]> = columns.iter().map(|c| c.spans.as_slice()).collect();
         let empty = Column::default();
-        let east_quads = |unknown: bool| {
+        let east_side = |unknown: bool| {
             let edge = EdgeColumn {
                 start: 0,
                 end: 16,
@@ -983,15 +1036,15 @@ mod refinement_tests {
                     opaque: true,
                 },
             );
-            mesh.solid
-                .as_chunks::<4>()
-                .0
-                .iter()
+            let quads = mesh.solid.as_chunks::<4>().0.iter();
+            let east: Vec<_> = quads
                 .filter(|quad| quad.iter().all(|v| v.pos[0] == 16.0))
-                .count()
+                .collect();
+            let height = east.iter().flat_map(|quad| quad.iter()).map(|v| v.pos[1]);
+            (east.len(), height.fold(f32::INFINITY, f32::min))
         };
-        assert!(east_quads(false) > 0, "a wall faces the empty neighbour");
-        assert_eq!(east_quads(true), 0, "none faces the unknown one");
+        assert_eq!(east_side(false), (1, -64.0), "all of it");
+        assert_eq!(east_side(true), (1, 100.0 - SKIRT), "the skirt alone");
     }
 }
 
@@ -1234,6 +1287,57 @@ fn add_side<L: Look>(
     if floor < segment.max {
         add(floor, segment.max);
     }
+}
+
+/// How far down a tile's sides go on inside the ground of the tile beside it.
+const SKIRT: f32 = 96.0;
+/// Solid runs thinner than this with others below them are the crowns of trees.
+const CROWN: f32 = 6.0;
+/// Where the ground's side goes on below the top of `neighbor`, the column it
+/// faces (none: not known yet), hidden by that column's own ground: its bottom
+/// and top, the span to paint it as, and the sky light over it.
+///
+/// A tile that takes another's place (a finer one, or one with its detail)
+/// stands a little higher or lower at its edge than the one before it, and its
+/// neighbours' sides fit the old one until they are meshed again, some frames
+/// later. Without this the sky shone through the ground along the whole edge
+/// meanwhile, in stripes, at every step a far view sharpens by.
+///
+/// One face a cell, of what lies at its top: it shows for those frames only.
+/// It keeps to one solid run of the neighbour's, as in the gaps between them a
+/// side is drawn already, and two faces in one place flicker.
+fn skirt<'a, L>(
+    column: &[Segment<'a, L>],
+    neighbor: Option<&Vec<Segment<'_, L>>>,
+    own_sky: u16,
+) -> Option<(f32, f32, &'a Span, u16)> {
+    // The highest solid run that begins below `under`, crowns aside.
+    let highest = |column: &[Segment<'_, L>], under: f32| {
+        let (mut found, mut run): (Option<(f32, f32)>, Option<(f32, f32)>) = (None, None);
+        for solid in column.iter().filter(|s| s.material.opaque) {
+            if solid.min >= under {
+                break;
+            }
+            run = Some(match run {
+                Some((from, to)) if solid.min <= to => (from, solid.max),
+                _ => (solid.min, solid.max),
+            });
+            if found.is_none_or(|f| run.is_some_and(|r| r.0 == f.0 || r.1 - r.0 >= CROWN)) {
+                found = run;
+            }
+        }
+        found
+    };
+    let (mut bottom, mut top) = highest(column, f32::INFINITY)?;
+    let mut sky = own_sky;
+    if let Some(neighbor) = neighbor {
+        let (from, to) = highest(neighbor, top)?;
+        (bottom, top) = (bottom.max(from), top.min(to));
+        sky = neighbor.last().map_or(sky, |top| top.span.light & 0xff);
+    }
+    bottom = bottom.max(top - SKIRT);
+    let at = column.iter().find(|s| s.min < top && s.max >= top)?;
+    (bottom < top).then_some((bottom, top, at.span, sky))
 }
 
 fn merge(rects: &mut Vec<Rect>) {
@@ -2163,27 +2267,25 @@ mod tests {
             &[],
             material,
         );
-        let walls: Vec<_> = mesh
-            .solid
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|quad| normal(quad).x < 0.0)
-            .collect();
-        assert_eq!(walls.len(), 1);
-        let wall = walls[0];
-        assert!(wall.iter().all(|v| v.pos[0] == 0.0
-            && (1.0..=2.0).contains(&v.pos[2])
-            && (8.0..=16.0).contains(&v.pos[1])));
-        assert_eq!(normal(wall).length(), 8.0);
+        for z in [0.5, 1.5, 2.5, 31.5] {
+            for y in [1.0, 7.5, 8.5, 15.5] {
+                assert_eq!(drawn(&mesh, [0.0, y, z], glam::Vec3::NEG_X), 1, "{y} {z}");
+            }
+        }
     }
     #[test]
-    fn tile_halo_culls_shared_walls_but_keeps_steps_and_gaps() {
+    fn tile_halo_keeps_steps_and_gaps_and_draws_no_side_twice() {
         let mut columns = columns();
         for column in &mut columns {
             column.spans = vec![span(0, 16, 1)].into();
         }
         let mut neighbors = columns[..4 * CELLS].to_vec();
+        for column in &mut neighbors[CELLS..2 * CELLS] {
+            column.spans = vec![span(0, 8, 1)].into();
+        }
+        for column in &mut neighbors[..CELLS] {
+            column.spans = vec![span(0, 3, 1), span(9, 16, 1)].into();
+        }
         let key = TileKey {
             x: 0,
             z: 0,
@@ -2191,43 +2293,112 @@ mod tests {
         };
         let covered = FxHashSet::default();
         let mesh = mesh_columns_with_neighbors(key, &columns, &covered, None, &neighbors, material);
+        for y in [8.5, 15.5] {
+            assert_eq!(drawn(&mesh, [16.0, y, 5.5], glam::Vec3::X), 1, "step {y}");
+        }
+        for y in [3.5, 8.5] {
+            assert_eq!(drawn(&mesh, [0.0, y, 5.5], glam::Vec3::NEG_X), 1, "gap {y}");
+        }
         assert_eq!(
-            mesh.solid.len(),
-            2 * 4,
-            "only the top and real bottom remain"
+            drawn(&mesh, [0.0, 1.5, 5.5], glam::Vec3::NEG_X),
+            0,
+            "below the neighbour's cave its ground hides the side"
         );
-        assert!(
-            mesh.solid
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|q| normal(q).y != 0.0)
-        );
-
-        for column in &mut neighbors[CELLS..2 * CELLS] {
-            column.spans = vec![span(0, 8, 1)].into();
+    }
+    /// How many faces that look along `way` cover the point `at`.
+    fn drawn(mesh: &SectionMesh, at: [f32; 3], way: glam::Vec3) -> usize {
+        let quads = mesh.solid.as_chunks::<4>().0.iter();
+        let covers = |q: &&[TerrainVertex; 4]| {
+            normal(q).dot(way) > 0.0
+                && (0..3).all(|i| {
+                    let (min, max) = q
+                        .iter()
+                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), v| {
+                            (min.min(v.pos[i]), max.max(v.pos[i]))
+                        });
+                    (min..=max).contains(&at[i])
+                })
+        };
+        quads.filter(covers).count()
+    }
+    /// The tile beside this one is replaced by one that lies lower at the edge
+    /// (its finer tiles, its detail): until this one is meshed again its side
+    /// still has to reach down to the new ground, or the sky shows between. A
+    /// tree's crown beside it hides its side, and is not taken for the ground.
+    #[test]
+    fn no_gap_opens_when_the_neighbor_sinks() {
+        let mut columns = columns();
+        for column in &mut columns {
+            column.spans = vec![span(-64, 90, 1), span(90, 100, 3)].into();
         }
-        for column in &mut neighbors[..CELLS] {
-            column.spans = vec![span(0, 3, 1), span(7, 16, 1)].into();
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 0,
+        };
+        for before in [70, 95, 100, 130] {
+            let mut neighbors = columns[..4 * CELLS].to_vec();
+            for column in &mut neighbors[CELLS..2 * CELLS] {
+                column.spans = vec![span(-64, before, 1), span(before + 4, before + 7, 4)].into();
+            }
+            let covered = FxHashSet::default();
+            let mesh =
+                mesh_columns_with_neighbors(key, &columns, &covered, None, &neighbors, material);
+            let crown = before + 4..before + 7;
+            for y in (before.min(100) - 60..100).filter(|y| !crown.contains(y)) {
+                let at = [16.0, f32::from(y) + 0.5, 5.5];
+                assert_eq!(drawn(&mesh, at, glam::Vec3::X), 1, "{y}, before {before}");
+            }
         }
-        let mesh = mesh_columns_with_neighbors(key, &columns, &covered, None, &neighbors, material);
-        assert_eq!(mesh.solid.len(), 4 * 4);
-        let sides: Vec<_> = mesh
-            .solid
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|q| normal(q).y == 0.0)
-            .collect();
-        assert_eq!(sides.len(), 2);
-        for q in sides {
-            let min = q.iter().map(|v| v.pos[1]).fold(f32::INFINITY, f32::min);
-            let max = q.iter().map(|v| v.pos[1]).fold(f32::NEG_INFINITY, f32::max);
-            if normal(q).x > 0.0 {
-                assert_eq!((min, max), (8.0, 16.0));
-            } else {
-                assert!(normal(q).x < 0.0);
-                assert_eq!((min, max), (3.0, 7.0));
+    }
+    /// Two faces in one place flicker as the camera moves: whatever lies on
+    /// both sides of the edge, each point of a side is drawn once at most, and
+    /// once where the neighbour leaves it open.
+    #[test]
+    fn a_side_and_its_skirt_never_share_a_place() {
+        let mut seed = 7u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % below
+        };
+        let mut column = || {
+            let mut spans = Vec::new();
+            let mut y = 0;
+            for _ in 0..1 + random(5) {
+                let min = y + [0, 0, 1, 5][random(4) as usize];
+                y = min + 1 + random(12) as i16;
+                spans.push(span(min, y, 1 + random(4)));
+            }
+            Column {
+                surface: None,
+                spans: spans.into(),
+            }
+        };
+        let key = TileKey {
+            x: 0,
+            z: 0,
+            level: 0,
+        };
+        for _ in 0..40 {
+            let columns: Vec<_> = (0..CELLS * CELLS).map(|_| column()).collect();
+            let neighbors: Vec<_> = (0..4 * CELLS).map(|_| column()).collect();
+            let covered = FxHashSet::default();
+            let mesh =
+                mesh_columns_with_neighbors(key, &columns, &covered, None, &neighbors, material);
+            let solid = |column: &Column, y: i16| {
+                let mut spans = column.spans.iter();
+                spans.any(|s| s.state.0 != 2 && (s.min..s.max).contains(&y))
+            };
+            for z in 0..CELLS {
+                for y in 0..80 {
+                    let at = [16.0, f32::from(y) + 0.5, z as f32 + 0.5];
+                    let faces = drawn(&mesh, at, glam::Vec3::X);
+                    assert!(faces <= 1, "{faces} faces at {at:?}");
+                    let own = solid(&columns[z * CELLS + CELLS - 1], y);
+                    if own && !solid(&neighbors[CELLS + z], y) {
+                        assert_eq!(faces, 1, "a hole at {at:?}");
+                    }
+                }
             }
         }
     }

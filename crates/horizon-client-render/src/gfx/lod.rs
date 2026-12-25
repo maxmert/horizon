@@ -299,7 +299,14 @@ impl LodTracker {
                 kept.extend(cut.iter().map(|&(x, z)| TileKey { x, z, level: 0 }));
                 let above = ancestors_of(&kept);
                 for key in newly_dying {
-                    let alone = !overlaps_set(key, &kept, &above);
+                    // A coarser tile about to fill its place first shows the
+                    // mesh that leaves room for it: it stays as long, whole.
+                    let mut node = key;
+                    let alone = !overlaps_set(key, &kept, &above)
+                        && !(key.level..MAX_LEVEL).any(|_| {
+                            node = node.parent();
+                            self.previous.contains(&node)
+                        });
                     if let Some(tile) = lods.get_mut(&key)
                         && tile.dying.is_none()
                     {
@@ -342,6 +349,10 @@ struct StandIn<M> {
 
 /// How long a tile takes to fade in over the ones it replaces.
 pub(super) const FADE: Duration = Duration::from_millis(600);
+/// How much longer a tile keeps its fade's last step, all of it drawn: the ones
+/// it replaces go a little after `FADE`, on the next `upload_lods`. Whole before
+/// that, it lay exactly in their place for a frame, both waters drawn.
+const HOLD: Duration = Duration::from_millis(100);
 
 /// A tile or section fading in: 0 drawn whole, else 1 + `level` * 129 +
 /// `shown`, `shown` 1 to 63 sixty-fourths of `FADE` (`fade_out_code`: 65 to
@@ -352,13 +363,12 @@ pub(super) const FADE: Duration = Duration::from_millis(600);
 /// most, over the solid tiles it replaces, which stay until it is whole
 /// (`upload_lods`): no pixel fought over, no hole. None: nothing to draw yet.
 pub(super) fn fade_code(shown: Option<Instant>, level: u8, now: Instant) -> Option<u32> {
-    let faded = now.saturating_duration_since(shown?).as_secs_f32() / FADE.as_secs_f32();
-    let shown = (faded * 64.0) as u32 + 1;
-    Some(if shown >= 64 {
-        0
-    } else {
-        1 + u32::from(level) * 129 + shown
-    })
+    let age = now.saturating_duration_since(shown?);
+    if age >= FADE + HOLD {
+        return Some(0);
+    }
+    let faded = age.as_secs_f32() / FADE.as_secs_f32();
+    Some(1 + u32::from(level) * 129 + ((faded * 64.0) as u32 + 1).min(63))
 }
 /// A section past the render distance that far terrain is coming in under:
 /// whole, a fading-out code at its start (terrain.wgsl's `fade_depth` draws
@@ -409,19 +419,18 @@ impl Bounds {
 
 /// A tile's instance: like a section's, with the UV step of merged faces.
 /// A fading tile's step is negated past its `fade_code`, which the shaders
-/// read back as the whole part (they take the step as `fract(abs(w))`).
-pub(super) fn instance(origin: [f32; 3], fade: u32) -> [f32; 4] {
+/// read back as the whole part (they take the step as `fract(abs(w))`). A whole
+/// one's holds its level in the mantissa, free as the step is a power of two:
+/// where two tiles overlap, the finer is drawn in front (`fade_depth`).
+pub(super) fn instance(tile: &Visible) -> [f32; 4] {
     let step = 1.0 / crate::mesher::TILED_UV_STEPS;
-    [
-        origin[0],
-        origin[1],
-        origin[2],
-        if fade == 0 {
-            step
-        } else {
-            -(fade as f32 + step)
-        },
-    ]
+    let [x, y, z] = tile.origin;
+    let w = if tile.fade == 0 {
+        f32::from_bits(step.to_bits() | u32::from(tile.key.level))
+    } else {
+        -(tile.fade as f32 + step)
+    };
+    [x, y, z, w]
 }
 
 pub(super) struct Visible {
@@ -469,7 +478,36 @@ impl Tile {
     }
 }
 
+/// What a tile's next mesh takes over (`Tile::hand_over`): since when it has
+/// shown, the mesh standing in for it, and one to release.
+type HandOver<M> = (Option<Instant>, Option<Box<StandIn<M>>>, Option<M>);
+
 impl<M> Tile<M> {
+    /// Meshed again. With `keep` the old mesh stands in until this job's new
+    /// tiles are in, and one that does already starts over: on its first job's
+    /// time it went in the middle of this one's uploads, a hole where the new
+    /// tiles did not show yet. One leaving that comes back shows on: hidden
+    /// until the job's end, it was a hole as well.
+    fn hand_over(self, keep: bool) -> HandOver<M> {
+        match self.previous {
+            Some(mut previous) => {
+                if keep {
+                    previous.since = None;
+                }
+                (self.shown, Some(previous), Some(*self.mesh))
+            }
+            None if keep => {
+                let previous = StandIn {
+                    mesh: *self.mesh,
+                    bounds: self.bounds,
+                    since: None,
+                };
+                (self.shown, Some(Box::new(previous)), None)
+            }
+            None => (self.shown, None, Some(*self.mesh)),
+        }
+    }
+
     #[inline]
     fn visible(
         &self,
@@ -488,7 +526,7 @@ impl<M> Tile<M> {
         let distance = self.bounds.visible(origin, frustum)?;
         let fade = match self.dying {
             Some(since) if self.alone => fade_out_code(since, key.level, now),
-            // Past FADE the code is always zero. Compare against one
+            // Past FADE and HOLD the code is always zero. Compare against one
             // cutoff per frame instead of converting every age to seconds.
             _ if self.shown <= whole => 0,
             _ => fade_code(self.shown, key.level, now)?,
@@ -545,31 +583,13 @@ impl Renderer {
             copies.tile(key, mesh);
         }
         let old_slot = self.lods.get(&key).map(|tile| tile.cull_slot);
-        let (shown, previous) = match self.lods.remove(&key) {
-            Some(old) if old.dying.is_none() => match old.previous {
-                Some(previous) => {
-                    self.release_mesh(*old.mesh);
-                    (old.shown, Some(previous))
-                }
-                None if keep => (
-                    old.shown,
-                    Some(Box::new(StandIn {
-                        mesh: *old.mesh,
-                        bounds: old.bounds,
-                        since: None,
-                    })),
-                ),
-                None => {
-                    self.release_mesh(*old.mesh);
-                    (old.shown, None)
-                }
-            },
-            Some(old) => {
-                self.release_tile(old);
-                (None, None)
+        let (shown, previous) = self.lods.remove(&key).map_or((None, None), |old| {
+            let (shown, previous, left) = old.hand_over(keep);
+            if let Some(mesh) = left {
+                self.release_mesh(mesh);
             }
-            None => (None, None),
-        };
+            (shown, previous)
+        });
         match Bounds::mesh(mesh).zip(self.upload_mesh(mesh, crate::mesher::TILED_UV_STEPS as u16)) {
             Some((bounds, mesh)) => {
                 let cull_slot = old_slot.unwrap_or_else(|| {
@@ -767,6 +787,38 @@ mod tests {
     use super::*;
     use crate::mesher::TerrainVertex;
 
+    /// terrain.wgsl's `instance_step`, `tile_level` and `fade_code` read back
+    /// what `instance` packs, at every level and fade step.
+    #[test]
+    fn an_instance_carries_the_level_and_the_fade() {
+        for level in 0..=MAX_LEVEL {
+            for step in 0..=128 {
+                let fade = if step == 0 {
+                    0
+                } else {
+                    1 + u32::from(level) * 129 + step
+                };
+                let [x, y, z, w] = instance(&Visible {
+                    key: TileKey { x: 0, z: 0, level },
+                    distance: 0,
+                    origin: [1.0, 2.0, 3.0],
+                    fade,
+                    old: false,
+                });
+                assert_eq!([x, y, z], [1.0, 2.0, 3.0]);
+                let (code, uv_step, read) = if w > 0.0 {
+                    let bits = w.to_bits();
+                    (0, f32::from_bits(bits & 0xff80_0000), bits & 0x7f_ffff)
+                } else {
+                    let code = -w as u32;
+                    (code, w.abs().fract(), (code - 1) / 129)
+                };
+                assert_eq!((code, uv_step), (fade, 0.03125), "{level} {step}");
+                assert_eq!(read, u32::from(level), "{step}");
+            }
+        }
+    }
+
     #[test]
     fn tiles_fade_in_on_their_own_grid() {
         let start = Instant::now();
@@ -782,7 +834,13 @@ mod tests {
             assert!(shown > last && shown < 64, "{shown} at {ms} ms");
             last = shown;
         }
-        assert_eq!(fade_code(Some(start), 10, at(600)), Some(0), "whole");
+        // All of it drawn, still in front: the tiles it replaces go a frame or
+        // more after 600 ms (`collect_faded`), at the same depth as a whole one.
+        for ms in [600, 650, 699] {
+            let code = fade_code(Some(start), 10, at(ms)).map(decode);
+            assert_eq!(code, Some((10, 63)), "{ms} ms");
+        }
+        assert_eq!(fade_code(Some(start), 10, at(700)), Some(0), "whole");
         // Fading out: 65 to 128, then nothing drawn (128) until released.
         let mut last = 64;
         for ms in [0, 100, 300, 500, 590] {
@@ -1134,7 +1192,10 @@ mod tests {
             }
         }
         for &key in removed {
-            let alone = !overlaps_set(key, &kept, &above);
+            let stands_in =
+                |above: &TileKey| lods.get(above).is_some_and(|tile| tile.previous.is_some());
+            let alone =
+                !overlaps_set(key, &kept, &above) && !ancestors_of([&key]).iter().any(stands_in);
             if let Some(tile) = lods.get_mut(&key)
                 && tile.dying.is_none()
             {
@@ -1281,21 +1342,9 @@ mod tests {
                       key: TileKey,
                       keep: bool,
                       mesh_id: u32| {
-            let (shown, previous) = match lods.remove(&key) {
-                Some(old) if old.dying.is_none() => match old.previous {
-                    Some(prev) => (old.shown, Some(prev)),
-                    None if keep => (
-                        old.shown,
-                        Some(Box::new(StandIn {
-                            mesh: mesh_id,
-                            bounds: old.bounds,
-                            since: None,
-                        })),
-                    ),
-                    None => (old.shown, None),
-                },
-                _ => (None, None),
-            };
+            let (shown, previous, _) = lods
+                .remove(&key)
+                .map_or((None, None, None), |old| old.hand_over(keep));
             tracker.record_uploaded(key, shown.is_some(), previous.is_some());
             lods.insert(
                 key,
@@ -1338,7 +1387,7 @@ mod tests {
         let whole_t0 = t0.checked_sub(FADE).unwrap_or(t0);
         assert_eq!(fast[&parent].shown, Some(whole_t0));
         let previous = fast[&parent].previous.as_ref().unwrap();
-        assert_eq!((previous.mesh, previous.since), (10, Some(t0)));
+        assert_eq!((previous.mesh, previous.since), (1, Some(t0)));
 
         // Batch 2: non-empty removed covering:
         // - `parent` replaced by finer `child0` & `child1` (over_replaced=true, alone=false)
@@ -1431,6 +1480,61 @@ mod tests {
             None,
             &current,
         ));
+    }
+
+    /// A coarse tile meshed around new finer ones, twice: the mesh standing in
+    /// for it does not go while the second job's tiles do not show yet. And a
+    /// finer tile it takes the place of stays whole as long.
+    #[test]
+    fn a_stand_in_lasts_until_the_last_job_that_needs_it() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let (none, cut) = (FxHashSet::default(), FxHashSet::default());
+        let coarse = TileKey {
+            x: 0,
+            z: 0,
+            level: 1,
+        };
+        let [first, second] = [0, 1].map(|x| TileKey { x, z: 0, level: 0 });
+        let mut lods = Tiles::default();
+        let mut tracker = LodTracker::default();
+        let upload = |lods: &mut Tiles<u32>, tracker: &mut LodTracker, key, id, keep| {
+            let (shown, previous, _) = lods
+                .remove(&key)
+                .map_or((None, None, None), |old| old.hand_over(keep));
+            tracker.record_uploaded(key, shown.is_some(), previous.is_some());
+            let tile = Tile {
+                previous,
+                ..whole_tile(id, shown)
+            };
+            lods.insert(key, tile);
+        };
+        let stand_in = |lods: &Tiles<u32>| lods[&coarse].previous.as_ref().map(|p| p.mesh);
+
+        upload(&mut lods, &mut tracker, coarse, 1, false);
+        tracker.finish_batch(&mut lods, none.clone(), None, &cut, at(0));
+        upload(&mut lods, &mut tracker, first, 2, false);
+        upload(&mut lods, &mut tracker, coarse, 3, true);
+        tracker.finish_batch(&mut lods, none.clone(), None, &cut, at(100));
+
+        upload(&mut lods, &mut tracker, second, 4, false);
+        upload(&mut lods, &mut tracker, coarse, 5, true);
+        assert!(tracker.expire_previous(&mut lods, at(900)).is_empty());
+        assert_eq!(stand_in(&lods), Some(1), "`second` does not show yet");
+        tracker.finish_batch(&mut lods, none, None, &cut, at(1000));
+        assert!(tracker.expire_previous(&mut lods, at(1500)).is_empty());
+
+        upload(&mut lods, &mut tracker, coarse, 6, true);
+        let removed = [first].into_iter().collect();
+        tracker.finish_batch(&mut lods, removed, None, &cut, at(1550));
+        assert!(!lods[&first].alone, "it fades out over the stand-in");
+        assert_eq!(tracker.expire_previous(&mut lods, at(2150)), [1]);
+        assert_eq!(tracker.collect_faded(&lods, at(2150)), [first]);
+
+        // Wanted again before it has gone: it never stops showing.
+        upload(&mut lods, &mut tracker, first, 7, false);
+        assert!(lods[&first].shown.is_some() && lods[&first].dying.is_none());
+        assert!(tracker.dying.is_empty() && tracker.unshown.is_empty());
     }
 
     #[test]

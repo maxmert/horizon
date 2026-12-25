@@ -2832,16 +2832,20 @@ enum Done {
         key: TileKey,
         tile: Option<TileColumns>,
     },
-    Mesh {
-        key: TileKey,
-        version: u64,
-        mesh: SectionMesh,
-        canceled: Arc<AtomicBool>,
-    },
+    Mesh(Meshed),
     MeshCanceled {
         key: TileKey,
         version: u64,
     },
+}
+/// A finished tile mesh.
+struct Meshed {
+    key: TileKey,
+    version: u64,
+    mesh: SectionMesh,
+    /// The finer tiles it leaves room for.
+    finer: Vec<TileKey>,
+    canceled: Arc<AtomicBool>,
 }
 /// One tile's mesh job. Every job of a batch shares one immutable snapshot,
 /// so tiles are meshed in parallel without cloning columns or maps.
@@ -3110,6 +3114,8 @@ pub struct Lod {
     /// The newest revision accepted by the renderer for each active tile.
     /// Older in-flight results can still fill a hole while a newer job waits.
     shown_version: FxHashMap<TileKey, u64>,
+    /// Meshes that leave room for finer tiles with no mesh yet (`take_mesh`).
+    early: FxHashMap<TileKey, Meshed>,
     /// Cancellation tokens for queued or running jobs of active tiles.
     mesh_cancel: FxHashMap<TileKey, Arc<AtomicBool>>,
     next_version: u64,
@@ -3308,12 +3314,13 @@ impl Lod {
                                     continue;
                                 }
                                 if tx
-                                    .send(Done::Mesh {
+                                    .send(Done::Mesh(Meshed {
                                         key: job.key,
                                         version: job.version,
                                         mesh,
+                                        finer: input.finer,
                                         canceled: job.canceled,
-                                    })
+                                    }))
                                     .is_err()
                                 {
                                     return;
@@ -3486,6 +3493,7 @@ impl Lod {
             dirty: FxHashMap::default(),
             mesh_version: FxHashMap::default(),
             shown_version: FxHashMap::default(),
+            early: FxHashMap::default(),
             mesh_cancel: FxHashMap::default(),
             next_version: 1,
             outstanding_meshes: 0,
@@ -3797,6 +3805,7 @@ impl Lod {
                     self.cancel_mesh(node);
                     self.mesh_version.remove(&node);
                     self.shown_version.remove(&node);
+                    self.early.remove(&node);
                     self.meshed.remove(&node);
                     self.unmeshed.remove(&node);
                     self.dirty.remove(&node);
@@ -4693,6 +4702,7 @@ impl Lod {
         self.mesh_version.retain(|key, _| self.active.contains(key));
         self.shown_version
             .retain(|key, _| self.active.contains(key));
+        self.early.retain(|key, _| self.active.contains(key));
         self.dirty.retain(|key, _| self.active.contains(key));
         self.meshed.retain(|key| self.active.contains(key));
         self.unmeshed.retain(|key| self.active.contains(key));
@@ -4742,14 +4752,9 @@ impl Lod {
                 ),
                 Done::DetailRequested => self.detail_request_pending = false,
                 Done::Sample { key, tile } => self.finish_tile(key, tile),
-                Done::Mesh {
-                    key,
-                    version,
-                    mesh,
-                    canceled,
-                } => {
+                Done::Mesh(done) => {
                     self.outstanding_meshes = self.outstanding_meshes.saturating_sub(1);
-                    self.accept_mesh(key, version, mesh, canceled.load(Ordering::Acquire), meshes);
+                    self.take_mesh(done, meshes);
                 }
                 Done::MeshCanceled { key, version } => {
                     self.outstanding_meshes = self.outstanding_meshes.saturating_sub(1);
@@ -4759,6 +4764,30 @@ impl Lod {
                 }
             }
         }
+        if !self.early.is_empty() {
+            for done in std::mem::take(&mut self.early).into_values() {
+                self.take_mesh(done, meshes);
+            }
+        }
+    }
+    /// A finished mesh of a drawn tile that leaves room for a finer one waits
+    /// until that has a mesh too. Jobs finish in any order, a coarse tile's
+    /// often long before the finer ones' (nearer for its size): drawn at once,
+    /// the finer tile's whole place was a hole until its mesh came.
+    fn take_mesh(&mut self, done: Meshed, meshes: &mut Vec<(TileKey, SectionMesh)>) {
+        let shown = |key: &TileKey| self.shown_version.contains_key(key);
+        if shown(&done.key) && !done.finer.iter().all(shown) {
+            let early = self.early.get(&done.key);
+            if early.is_none_or(|early| early.version < done.version) {
+                self.early.insert(done.key, done);
+            }
+            return;
+        }
+        let canceled = done.canceled.load(Ordering::Acquire);
+        let Meshed {
+            key, version, mesh, ..
+        } = done;
+        self.accept_mesh(key, version, mesh, &done.finer, canceled, meshes);
     }
     /// Applies a summary while the frame has budget and nothing is already
     /// waiting, else leaves it for a later frame.
@@ -4793,6 +4822,7 @@ impl Lod {
         key: TileKey,
         version: u64,
         mesh: SectionMesh,
+        finer: &[TileKey],
         canceled: bool,
         meshes: &mut Vec<(TileKey, SectionMesh)>,
     ) {
@@ -4808,7 +4838,11 @@ impl Lod {
         }
         self.shown_version.insert(key, version);
         meshes.push((key, mesh));
-        self.meshed.insert(key);
+        // One that still leaves room for a finer tile that has left the
+        // selection does not replace it: that stays until the next one.
+        if finer.iter().all(|finer| self.active.contains(finer)) {
+            self.meshed.insert(key);
+        }
         // Only the newest revision settles the tile; an older one fills the
         // frame and stays dirty, so the pending job still runs.
         if newest {
@@ -7939,7 +7973,7 @@ mod tests {
         let mut meshes = Vec::new();
 
         // The older batch's result arrives while the newer job is pending.
-        lod.accept_mesh(key, older, SectionMesh::default(), false, &mut meshes);
+        lod.accept_mesh(key, older, SectionMesh::default(), &[], false, &mut meshes);
         assert_eq!(meshes.len(), 1, "an older result newer than shown is used");
         assert_eq!(lod.shown_version.get(&key), Some(&older));
         assert!(lod.meshed.contains(&key));
@@ -7948,11 +7982,11 @@ mod tests {
         assert!(lod.unmeshed.contains(&key), "the pending job still owns it");
 
         // A result older than what is shown is not drawn again.
-        lod.accept_mesh(key, older, SectionMesh::default(), false, &mut meshes);
+        lod.accept_mesh(key, older, SectionMesh::default(), &[], false, &mut meshes);
         assert_eq!(meshes.len(), 1, "the same revision is not redrawn");
 
         // The newest settles the tile.
-        lod.accept_mesh(key, newest, SectionMesh::default(), false, &mut meshes);
+        lod.accept_mesh(key, newest, SectionMesh::default(), &[], false, &mut meshes);
         assert_eq!(meshes.len(), 2);
         assert_eq!(lod.shown_version.get(&key), Some(&newest));
         assert!(
@@ -7964,11 +7998,90 @@ mod tests {
         // however new they are.
         lod.mark_mesh(key);
         let next = *lod.mesh_version.get(&key).unwrap();
-        lod.accept_mesh(key, next, SectionMesh::default(), true, &mut meshes);
+        lod.accept_mesh(key, next, SectionMesh::default(), &[], true, &mut meshes);
         assert_eq!(meshes.len(), 2, "a canceled result is dropped");
         lod.active.remove(&key);
-        lod.accept_mesh(key, next + 1, SectionMesh::default(), false, &mut meshes);
+        lod.accept_mesh(
+            key,
+            next + 1,
+            SectionMesh::default(),
+            &[],
+            false,
+            &mut meshes,
+        );
         assert_eq!(meshes.len(), 2, "a tile that left the view is dropped");
+    }
+
+    /// A coarse tile's mesh that leaves room for a finer one never comes before
+    /// that one's: the place would be a hole. Nor does it let go of a finer
+    /// tile that left the selection while it was meshed.
+    #[test]
+    fn a_mesh_with_room_for_a_finer_tile_waits_for_it() {
+        let mut lod = Lod::scheduler_for_test();
+        let coarse = TileKey {
+            x: 0,
+            z: 0,
+            level: 1,
+        };
+        let [first, second, ..] = coarse.children();
+        let mut meshes = Vec::new();
+        let mut done = |lod: &mut Lod, key: TileKey, finer: &[TileKey]| {
+            let version = lod.mesh_version[&key];
+            let result = Meshed {
+                key,
+                version,
+                mesh: SectionMesh::default(),
+                finer: finer.to_vec(),
+                canceled: Arc::new(AtomicBool::new(false)),
+            };
+            lod.take_mesh(result, &mut meshes);
+            lod.receive(&mut meshes);
+            std::mem::take(&mut meshes)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        lod.active.insert(coarse);
+        lod.mark_mesh(coarse);
+        assert_eq!(done(&mut lod, coarse, &[]), [coarse]);
+
+        lod.active.insert(first);
+        lod.mark_mesh(first);
+        lod.mark_mesh(coarse);
+        assert_eq!(done(&mut lod, coarse, &[first]), [], "a hole at `first`");
+        assert!(lod.unmeshed.contains(&coarse));
+        assert_eq!(done(&mut lod, first, &[]), [first, coarse]);
+        assert!(!lod.unmeshed.contains(&coarse) && lod.early.is_empty());
+
+        // The first mesh of a tile fills what it can at once.
+        let other = TileKey { x: 5, ..coarse };
+        lod.active.insert(other);
+        lod.mark_mesh(other);
+        assert_eq!(done(&mut lod, other, &[other.children()[0]]), [other]);
+
+        // `first` leaves while a mesh around it is under way.
+        lod.mark_mesh(coarse);
+        let around = lod.mesh_version[&coarse];
+        lod.active.remove(&first);
+        lod.removed_pending.insert(first);
+        lod.mark_mesh(coarse);
+        let newest = lod.mesh_version.insert(coarse, around).unwrap();
+        assert_eq!(done(&mut lod, coarse, &[first]), [coarse]);
+        lod.mesh_version.insert(coarse, newest);
+        lod.release_removed();
+        assert_eq!(lod.removed(), [], "nothing else fills its place yet");
+        assert_eq!(done(&mut lod, coarse, &[]), [coarse]);
+        lod.release_removed();
+        assert_eq!(lod.removed(), [first]);
+
+        // One that leaves takes its waiting mesh along.
+        lod.active.insert(second);
+        lod.mark_mesh(coarse);
+        assert_eq!(done(&mut lod, coarse, &[second]), []);
+        assert!(lod.early.contains_key(&coarse));
+        lod.active.remove(&coarse);
+        lod.rebuild_selection();
+        assert!(lod.early.is_empty());
     }
 
     /// A neighbour inside the plan that is not drawn yet is unknown, not

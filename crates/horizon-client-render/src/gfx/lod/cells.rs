@@ -155,7 +155,7 @@ impl<M> Tiles<M> {
         now: Instant,
         out: &mut Vec<Visible>,
     ) {
-        let whole = now.checked_sub(super::FADE);
+        let whole = now.checked_sub(super::FADE + super::HOLD);
         let fine = self.fine.iter().filter_map(|(&coord, group)| {
             group
                 .intersects(coord, camera, view)
